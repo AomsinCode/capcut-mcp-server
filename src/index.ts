@@ -49,6 +49,26 @@ function zipDraft(files: Record<string, string>): Promise<Buffer> {
   });
 }
 
+type CanvasFormat = "phone" | "pc" | "square";
+
+const FORMATS: Record<CanvasFormat, { width: number; height: number; ratio: string }> = {
+  phone: { width: 1080, height: 1920, ratio: "9:16" },
+  pc: { width: 1920, height: 1080, ratio: "16:9" },
+  square: { width: 1080, height: 1080, ratio: "1:1" }
+};
+
+/** A draft records the OS it was made on; infer it from the clip paths. */
+function detectOs(clips: ClipSpec[]): "windows" | "mac" {
+  const p = clips[0]?.path ?? "";
+  return /^[A-Za-z]:[\\/]/.test(p) || p.startsWith("\\\\") ? "windows" : "mac";
+}
+
+function draftFolderFor(os: "windows" | "mac"): string {
+  return os === "windows"
+    ? "%LOCALAPPDATA%\\CapCut\\User Data\\Projects\\com.lveditor.draft"
+    : "~/Movies/CapCut/User Data/Projects/com.lveditor.draft";
+}
+
 function createServer(baseUrl: string): McpServer {
   const server = new McpServer({ name: "capcut-mcp", version: "1.0.0" });
 
@@ -58,19 +78,20 @@ function createServer(baseUrl: string): McpServer {
       title: "Create a CapCut draft",
       description:
         "Build a CapCut / JianYing project (timeline with clips, optional text overlays and captions) and return a download link for it. " +
-        "Clips are referenced by their absolute path on YOUR computer, so pass paths exactly as they exist on the user's machine. " +
-        "Nothing is uploaded: only the project JSON is generated. Download the .zip, unzip it into CapCut's drafts folder and open the project.",
+        "The clips are referenced by their absolute path on YOUR computer, so pass paths exactly as they exist in CapCut's media (e.g. C:\\Videos\\a.mp4 or /Users/me/Movies/a.mp4). " +
+        "The canvas defaults to a phone-shaped 1080x1920 (9:16) project; pass format=\"pc\" for 1920x1080, \"square\", or \"both\" for a 9:16 and a 16:9 copy of the same edit. " +
+        "Nothing is uploaded: only the project JSON is generated. Download the .zip, unzip it into CapCut's drafts folder (CapCut desktop on Windows or macOS) and open the project.",
       inputSchema: {
         name: z.string().min(1).describe("Project name shown in CapCut."),
         clips: z
           .array(
             z.object({
-              path: z.string().min(1).describe("Absolute path to the video or image on the user's machine."),
+              path: z.string().min(1).describe("Absolute path to the video or image on your machine."),
               start: z.number().min(0).optional().describe("Timeline position in seconds. Defaults to right after the previous clip."),
               duration: z.number().positive().optional().describe("How many seconds of the clip to use. Default 5."),
               sourceStart: z.number().min(0).optional().describe("Where in the source file to start, in seconds. Default 0."),
               type: z.enum(["video", "photo"]).optional().describe("Defaults to video."),
-              width: z.number().int().positive().optional().describe("Source width in px. Default 1920."),
+              width: z.number().int().positive().optional().describe("Source width in px (used for the media registry). Default 1920."),
               height: z.number().int().positive().optional().describe("Source height in px. Default 1080."),
               volume: z.number().min(0).max(1).optional().describe("Clip volume 0..1. Default 1.")
             })
@@ -90,56 +111,80 @@ function createServer(baseUrl: string): McpServer {
           )
           .optional()
           .describe("Optional text overlays / captions on their own track."),
-        width: z.number().int().positive().optional().describe("Canvas width. Default 1080."),
-        height: z.number().int().positive().optional().describe("Canvas height. Default 1920."),
+        format: z
+          .enum(["phone", "pc", "square", "both"])
+          .optional()
+          .describe(
+            'output shape: "phone" = 1080x1920 9:16 (default, TikTok/Reels/Shorts), "pc" = 1920x1080 16:9, "square" = 1080x1080 1:1, "both" = a 9:16 and a 16:9 copy of the same edit.'
+          ),
+        platform: z
+          .enum(["auto", "windows", "mac"])
+          .optional()
+          .describe('Which OS the draft is marked for. "auto" (default) detects it from the clip paths.'),
+        width: z.number().int().positive().optional().describe("Canvas width. Overrides format when given together with height."),
+        height: z.number().int().positive().optional().describe("Canvas height. Overrides format when given together with width."),
         fps: z.number().int().positive().optional().describe("Timeline frame rate. Default 30."),
         ratio: z.string().optional().describe('Canvas ratio label, e.g. "9:16", "16:9", "1:1". Inferred when omitted.')
       }
     },
     async (args) => {
       try {
-        const spec: DraftSpec = {
-          name: args.name,
-          width: args.width,
-          height: args.height,
-          fps: args.fps,
-          ratio: args.ratio,
-          clips: args.clips as ClipSpec[],
-          texts: (args.texts ?? []) as TextSpec[]
-        };
-        const files = draftFileMap(spec);
-        const id = randomUUID().slice(0, 8);
-        let totalSeconds = 0;
-        let cursor = 0;
-        for (const c of spec.clips) {
-          const d = c.duration ?? 5;
-          const s = c.start ?? cursor;
-          totalSeconds = Math.max(totalSeconds, s + d);
-          cursor = s + d;
-        }
-        for (const t of spec.texts ?? []) totalSeconds = Math.max(totalSeconds, t.start + t.duration);
-        const summary = {
-          name: spec.name,
-          clips: spec.clips.length,
-          texts: spec.texts?.length ?? 0,
-          canvas: `${spec.width ?? 1080}x${spec.height ?? 1920} @${spec.fps ?? 30}fps`,
-          durationSeconds: Math.round(totalSeconds * 100) / 100
-        };
-        drafts.set(id, { id, name: spec.name, files, summary, createdAt: Date.now() });
+        const clips = args.clips as ClipSpec[];
+        const texts = (args.texts ?? []) as TextSpec[];
+        const os: "windows" | "mac" =
+          args.platform && args.platform !== "auto" ? args.platform : detectOs(clips);
+        const fps = args.fps ?? 30;
+
+        const hasCustomCanvas = args.width != null && args.height != null;
+        const canvases: Array<{ key: string; width: number; height: number; ratio?: string }> = hasCustomCanvas
+          ? [{ key: "custom", width: args.width as number, height: args.height as number, ratio: args.ratio }]
+          : args.format === "both"
+            ? [
+                { key: "phone", ...FORMATS.phone },
+                { key: "pc", ...FORMATS.pc }
+              ]
+            : [{ key: args.format ?? "phone", ...FORMATS[(args.format ?? "phone") as CanvasFormat] }];
+
+        const totalSeconds = clips.reduce(
+          (max, c, i) =>
+            Math.max(max, (c.start ?? clips.slice(0, i).reduce((s, x) => s + (x.duration ?? 5), 0)) + (c.duration ?? 5)),
+          0
+        );
+
+        const variants = canvases.map((c) => {
+          const name =
+            canvases.length > 1 ? `${args.name} (${c.key === "phone" ? "9:16 phone" : "16:9 PC"})` : args.name;
+          const spec: DraftSpec = { name, width: c.width, height: c.height, fps, ratio: c.ratio, os, clips, texts };
+          const id = randomUUID().slice(0, 8);
+          const summary = {
+            name,
+            clips: clips.length,
+            texts: texts.length,
+            canvas: `${c.width}x${c.height} @${fps}fps`,
+            durationSeconds: Math.round(totalSeconds * 100) / 100
+          };
+          drafts.set(id, { id, name, files: draftFileMap(spec), summary, createdAt: Date.now() });
+          return { format: c.key, draftId: id, summary, downloadUrl: `${baseUrl}/download/${id}` };
+        });
+
+        const first = variants[0];
         return jsonResult({
           ok: true,
-          draftId: id,
-          summary,
-          downloadUrl: `${baseUrl}/download/${id}`,
+          draftId: first.draftId,
+          summary: first.summary,
+          downloadUrl: first.downloadUrl,
+          ...(variants.length > 1 ? { variants } : {}),
+          platform: os,
+          folderName: first.summary.name.replace(/[^\w\- ]+/g, "").trim() || "CapCut Draft",
           nextSteps: [
             "Download and unzip the file.",
-            "Move the unzipped folder into CapCut's drafts folder:",
-            "  Windows: %LOCALAPPDATA%\\CapCut\\User Data\\Projects\\com.lveditor.draft",
-            "  macOS: ~/Movies/CapCut/User Data/Projects/com.lveditor.draft",
-            "Open CapCut and the project appears in your drafts list.",
-            "Keep the media at the exact paths you passed - the draft links to them in place."
+            `Move the unzipped folder into CapCut's drafts folder (${os === "windows" ? "Windows" : "macOS"}):`,
+            `  ${draftFolderFor(os)}`,
+            "Open CapCut on that computer and the project appears in your drafts list.",
+            "The timeline references the media at the exact paths you passed - keep those files where they are.",
+            "CapCut on phones cannot open a generated draft folder; export the video on the computer instead."
           ],
-          note: "Download link expires in about 2 hours. Draft formats change between CapCut versions; if your build refuses the project, open and re-save a project in that build first, then regenerate."
+          note: "Link expires in about 2 hours. Draft formats change between CapCut versions; if a version refuses the project, open and re-save a project in that version first and tell me."
         });
       } catch (e) {
         return errorResult(e);
@@ -151,7 +196,7 @@ function createServer(baseUrl: string): McpServer {
     "list_drafts",
     {
       title: "List drafts created in this session",
-      description: "List CapCut drafts built through this server since it started, with download links.",
+      description: "List CapCut drafts built through this server since it started (with download links).",
       inputSchema: {}
     },
     async () => {
