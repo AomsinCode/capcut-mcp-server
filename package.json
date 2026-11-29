@@ -1,8 +1,8 @@
 {
   "name": "capcut-mcp",
-  "version": "1.0.0",
+  "version": "0.1.0",
   "private": true,
-  "description": "Hosted MCP server that builds CapCut drafts for Claude",
+  "description": "Hosted CapCut MCP server: builds CapCut drafts (phone 9:16, PC 16:9) for Claude, running on Render",
   "type": "module",
   "engines": {
     "node": ">=20"
