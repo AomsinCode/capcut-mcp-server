@@ -1,0 +1,15 @@
+services:
+  - type: web
+    name: capcut-mcp
+    runtime: node
+    plan: starter
+    buildCommand: npm install --no-audit --no-fund && npm run build
+    startCommand: npm start
+    healthCheckPath: /healthz
+    envVars:
+      - key: RENDER_API_KEY
+        sync: false
+      - key: MCP_AUTH_TOKEN
+        sync: false
+      - key: NODE_ENV
+        value: production
