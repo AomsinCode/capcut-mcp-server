@@ -34,6 +34,8 @@ export type DraftSpec = {
   height?: number;
   fps?: number;
   ratio?: string;
+  /** OS recorded in the draft's platform markers */
+  os?: "windows" | "mac";
   clips: ClipSpec[];
   texts?: TextSpec[];
 };
@@ -215,8 +217,8 @@ export function buildDraft(spec: DraftSpec): {
     render_index_track_mode_on: true,
     free_render_index_mode_on: false,
     canvas_config: { width, height, ratio, background: null },
-    platform: { app_source: "cc", app_version: APP_VERSION, os: "windows" },
-    last_modified_platform: { app_id: 359289, app_source: "cc", app_version: APP_VERSION, os: "windows" },
+    platform: { app_source: "cc", app_version: APP_VERSION, os: spec.os ?? "windows" },
+    last_modified_platform: { app_id: 359289, app_source: "cc", app_version: APP_VERSION, os: spec.os ?? "windows" },
     create_time: 0,
     update_time: 0,
     materials: {
